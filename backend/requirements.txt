@@ -1,0 +1,16 @@
+Django>=4.2,<5.0
+djangorestframework
+djangorestframework-simplejwt
+django-cors-headers
+Pillow
+
+# AI / Proctoring
+opencv-python
+face_recognition
+dlib
+numpy
+mediapipe
+ultralytics
+scikit-learn
+tensorflow
+cmake

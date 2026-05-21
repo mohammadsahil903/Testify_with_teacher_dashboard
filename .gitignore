@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+venv/
+.venv/
+*.pkl
+db.sqlite3
+
+# Node
+node_modules/
+dist/
+.env
+
+# AI
+cheating/
+logs/
+yolov8n.pt
+ml/model.pkl
+ml/scaler.pkl
+
+# Media
+backend/media/
