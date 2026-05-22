@@ -1,14 +1,13 @@
 import base64
 import datetime
 import os
-import pickle
 import numpy as np
 import cv2
 import logging
 
 from django.conf import settings
 from rest_framework.decorators import api_view, permission_classes, parser_classes
-from rest_framework.parsers import MultiPartParser, JSONParser
+from rest_framework.parsers import JSONParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
@@ -17,306 +16,295 @@ from .models import ProctoringSession, ProctoringViolation
 
 logger = logging.getLogger(__name__)
 
-# ─── Lazy-load heavy AI libraries so Django starts even without them ───────────
-def _load_ai_modules():
-    try:
-        import face_recognition
-        from ultralytics import YOLO
-        import mediapipe as mp
-        return face_recognition, YOLO, mp
-    except ImportError as e:
-        logger.warning(f"AI libraries not available: {e}")
-        return None, None, None
-
-# ─── Load face encodings once at startup ──────────────────────────────────────
 _known_encodings = []
 _known_names = []
 _encodings_loaded = False
+_last_capture_time = {}  # session_id -> timestamp
 
+# ── Ensure cheating folder exists ─────────────────────────────────────────────
+CHEATING_DIR = os.path.join(settings.BASE_DIR, 'cheating')
+os.makedirs(CHEATING_DIR, exist_ok=True)
+
+
+# ── Save cheating frame to disk ───────────────────────────────────────────────
+def save_cheating_frame(frame, reason, session_id):
+    """Saves a frame to cheating/ folder, max once every 3 seconds per session."""
+    global _last_capture_time
+    now = datetime.datetime.now()
+    last = _last_capture_time.get(session_id, datetime.datetime.min)
+
+    if (now - last).total_seconds() < 3:
+        return  # Too soon, skip
+
+    _last_capture_time[session_id] = now
+    timestamp = now.strftime('%Y%m%d_%H%M%S')
+    filename = f"{reason}_session{session_id}_{timestamp}.jpg"
+    filepath = os.path.join(CHEATING_DIR, filename)
+    cv2.imwrite(filepath, frame)
+    logger.warning(f"Cheating frame saved: {filename}")
+
+
+# ── Load face encodings ───────────────────────────────────────────────────────
 def _load_encodings():
     global _known_encodings, _known_names, _encodings_loaded
     if _encodings_loaded:
         return
-
-    dataset_path = str(settings.DATASET_DIR)
-    face_recognition, _, _ = _load_ai_modules()
-    if face_recognition is None or not os.path.exists(dataset_path):
-        _encodings_loaded = True
-        return
-
-    for person_name in os.listdir(dataset_path):
-        person_folder = os.path.join(dataset_path, person_name)
-        if not os.path.isdir(person_folder):
-            continue
-        for img_name in os.listdir(person_folder):
-            img_path = os.path.join(person_folder, img_name)
-            try:
-                image = face_recognition.load_image_file(img_path)
-                encodings = face_recognition.face_encodings(image)
-                if encodings:
-                    _known_encodings.append(encodings[0])
-                    _known_names.append(person_name)
-            except Exception as ex:
-                logger.error(f"Error loading face: {img_path} — {ex}")
-
+    try:
+        import pickle
+        encodings_path = os.path.join(settings.BASE_DIR, 'proctoring', 'encodings.pkl')
+        if os.path.exists(encodings_path):
+            with open(encodings_path, 'rb') as f:
+                data = pickle.load(f)
+                if isinstance(data, tuple):
+                    _known_encodings, _known_names = data
+    except Exception as e:
+        logger.warning(f"Could not load encodings.pkl: {e}")
     _encodings_loaded = True
     logger.info(f"Loaded {len(_known_names)} face encodings")
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# API: Start proctoring session
-# ──────────────────────────────────────────────────────────────────────────────
+# ── OpenCV cascades ───────────────────────────────────────────────────────────
+_face_cascade = None
+_eye_cascade  = None
+
+def _get_cascades():
+    global _face_cascade, _eye_cascade
+    if _face_cascade is None:
+        _face_cascade = cv2.CascadeClassifier(
+            cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
+        )
+        _eye_cascade = cv2.CascadeClassifier(
+            cv2.data.haarcascades + 'haarcascade_eye.xml'
+        )
+    return _face_cascade, _eye_cascade
+
+
+# ── Gaze detection ────────────────────────────────────────────────────────────
+def _check_gaze_opencv(gray, face):
+    try:
+        x, y, w, h = face
+        _, eye_cascade = _get_cascades()
+        roi_gray = gray[y:y+h, x:x+w]
+        eyes = eye_cascade.detectMultiScale(roi_gray, 1.1, 4)
+        if len(eyes) < 2:
+            return False
+        eyes = sorted(eyes, key=lambda e: e[0])
+        left_cx  = eyes[0][0] + eyes[0][2] // 2
+        right_cx = eyes[1][0] + eyes[1][2] // 2
+        avg_eye_x = (left_cx + right_cx) // 2
+        face_center = w // 2
+        return abs(avg_eye_x - face_center) > (w * 0.25)
+    except:
+        return False
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# API: Start session
+# ─────────────────────────────────────────────────────────────────────────────
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def start_session(request):
-    """
-    Called when student starts an exam.
-    Creates a ProctoringSession record.
-    POST body: { "exam_id": <int> }
-    """
-    if request.user.role != 'student':
-        return Response({'error': 'Only students can start proctoring'}, status=403)
-
     exam_id = request.data.get('exam_id')
     try:
         exam = Exam.objects.get(id=exam_id)
     except Exam.DoesNotExist:
         return Response({'error': 'Exam not found'}, status=404)
-
     session, created = ProctoringSession.objects.get_or_create(
-        student=request.user,
-        exam=exam,
+        student=request.user, exam=exam,
         defaults={'is_active': True}
     )
     if not created:
         session.is_active = True
         session.save()
+    return Response({'session_id': session.id})
 
-    return Response({'session_id': session.id, 'created': created})
 
-
-# ──────────────────────────────────────────────────────────────────────────────
-# API: End proctoring session
-# ──────────────────────────────────────────────────────────────────────────────
+# ─────────────────────────────────────────────────────────────────────────────
+# API: End session
+# ─────────────────────────────────────────────────────────────────────────────
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def end_session(request):
-    """
-    Called when student submits exam.
-    POST body: { "session_id": <int> }
-    """
     session_id = request.data.get('session_id')
     try:
         session = ProctoringSession.objects.get(id=session_id, student=request.user)
         session.is_active = False
-        session.ended_at = datetime.datetime.utcnow()
+        session.ended_at = datetime.datetime.now(datetime.timezone.utc)
         session.save()
         return Response({'msg': 'Session ended'})
     except ProctoringSession.DoesNotExist:
         return Response({'error': 'Session not found'}, status=404)
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# API: Analyze a webcam frame
-# ──────────────────────────────────────────────────────────────────────────────
+# ─────────────────────────────────────────────────────────────────────────────
+# API: Analyze frame
+# ─────────────────────────────────────────────────────────────────────────────
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
-@parser_classes([MultiPartParser, JSONParser])
+@parser_classes([JSONParser])
 def analyze_frame(request):
-    """
-    Receives a base64 frame from React, runs AI checks, saves violations.
-    POST body (JSON): {
-        "session_id": <int>,
-        "frame": "<base64 jpeg string>"
-    }
-    Returns: {
-        "violations": [...],
-        "suspicion_score": <float 0-1>,
-        "recognized_name": <str>
-    }
-    """
-    face_recognition, YOLO, mp = _load_ai_modules()
-    if face_recognition is None:
-        return Response({
-            'violations': [],
-            'suspicion_score': 0.0,
-            'recognized_name': 'AI_UNAVAILABLE',
-            'warning': 'AI libraries not installed. Install requirements first.'
-        })
-
-    _load_encodings()
-
     session_id = request.data.get('session_id')
-    frame_b64 = request.data.get('frame', '')
+    frame_b64  = request.data.get('frame', '')
 
-    # Decode the base64 frame from React
+    # Decode frame
     try:
         if ',' in frame_b64:
             frame_b64 = frame_b64.split(',')[1]
         img_bytes = base64.b64decode(frame_b64)
-        np_arr = np.frombuffer(img_bytes, np.uint8)
-        frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+        np_arr    = np.frombuffer(img_bytes, np.uint8)
+        frame     = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
         if frame is None:
             raise ValueError("Invalid image")
     except Exception as e:
-        return Response({'error': f'Invalid frame: {e}'}, status=400)
+        return Response({'violations': [], 'suspicion_score': 0.0,
+                         'recognized_name': 'ERROR'})
 
-    # Get proctoring session
     try:
         session = ProctoringSession.objects.get(id=session_id, student=request.user)
     except ProctoringSession.DoesNotExist:
         return Response({'error': 'Session not found'}, status=404)
 
-    violations = []
-    recognized_name = 'Unknown'
-    person_count = 0
-    phone_detected = False
-    gaze_off = False
+    violations      = []
+    recognized_name = 'NO_DATASET'
+    person_count    = 0
+    phone_detected  = False
+    gaze_off        = False
+    face_absent     = False
 
     small = cv2.resize(frame, (320, 240))
+    gray  = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
 
-    # ── YOLO: detect persons and phones ───────────────────────────────────────
+    # ── 1. OpenCV face detection ──────────────────────────────────────────────
+    face_cascade, _ = _get_cascades()
+    faces = face_cascade.detectMultiScale(gray, 1.1, 4, minSize=(40, 40))
+    person_count = len(faces)
+
+    if person_count == 0:
+        face_absent = True
+    elif person_count == 1:
+        gaze_off = _check_gaze_opencv(gray, faces[0])
+
+    # ── 2. YOLO for phone + better person count ───────────────────────────────
+    yolo_path = os.path.join(settings.BASE_DIR, 'proctoring', 'yolov8n.pt')
+    if os.path.exists(yolo_path) and os.path.getsize(yolo_path) > 1_000_000:
+        try:
+            from ultralytics import YOLO
+            yolo = YOLO(yolo_path)
+            results = yolo(small, verbose=False)
+            yolo_persons = 0
+            for r in results:
+                for box in r.boxes:
+                    cls = int(box.cls[0])
+                    if cls == 0:
+                        yolo_persons += 1
+                    elif cls == 67:
+                        phone_detected = True
+            if yolo_persons > person_count:
+                person_count = yolo_persons
+        except Exception as e:
+            logger.warning(f"YOLO error: {e}")
+
+    # ── 3. Face recognition ───────────────────────────────────────────────────
     try:
-        yolo_model = YOLO(str(settings.PROCTORING_DIR / 'yolov8n.pt'))
-        results = yolo_model(small, verbose=False)
+        import face_recognition
+        _load_encodings()
+        rgb  = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+        locs = face_recognition.face_locations(rgb, model='hog')
+        encs = face_recognition.face_encodings(rgb, locs)
 
-        for r in results:
-            for box in r.boxes:
-                cls = int(box.cls[0])
-                if cls == 0:   # person
-                    person_count += 1
-                elif cls == 67:  # phone
-                    phone_detected = True
-    except Exception as e:
-        logger.warning(f"YOLO error: {e}")
-
-    # ── Face recognition ──────────────────────────────────────────────────────
-    try:
-        rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
-        face_locations = face_recognition.face_locations(rgb)
-        face_encodings = face_recognition.face_encodings(rgb, face_locations)
-
-        if face_encodings and _known_encodings:
-            distances = face_recognition.face_distance(_known_encodings, face_encodings[0])
-            best = np.argmin(distances)
-            if distances[best] < 0.5:
-                recognized_name = _known_names[best]
+        if not locs:
+            face_absent = True
+            recognized_name = 'NO_FACE'
+        elif encs:
+            if _known_encodings:
+                distances = face_recognition.face_distance(_known_encodings, encs[0])
+                best = int(np.argmin(distances))
+                if distances[best] < 0.5:
+                    recognized_name = _known_names[best]
+                    safe_name = request.user.email.replace('@','_').replace('.','_')
+                    if recognized_name != safe_name:
+                        recognized_name = 'MISMATCH'
+                else:
+                    recognized_name = 'Unknown'
             else:
-                recognized_name = 'Unknown'
+                recognized_name = 'NO_DATASET'
     except Exception as e:
         logger.warning(f"Face recognition error: {e}")
 
-    # ── MediaPipe gaze check ───────────────────────────────────────────────────
-    try:
-        mp_face_mesh = mp.solutions.face_mesh
-        with mp_face_mesh.FaceMesh(max_num_faces=1) as face_mesh:
-            rgb_small = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
-            result = face_mesh.process(rgb_small)
-            if result.multi_face_landmarks:
-                lm = result.multi_face_landmarks[0].landmark
-                lx = lm[33].x * 320
-                rx = lm[263].x * 320
-                nx = lm[1].x * 320
-                center = (lx + rx) / 2
-                gaze_off = abs(nx - center) > 20
-    except Exception as e:
-        logger.warning(f"MediaPipe error: {e}")
-
-    # ── Build violations list ──────────────────────────────────────────────────
-    face_absent = person_count == 0
-
-    if face_absent:
+    # ── Build violations ──────────────────────────────────────────────────────
+    if face_absent or person_count == 0:
         violations.append('face_absent')
+        save_cheating_frame(small, 'face_absent', session_id)
+
     if person_count > 1:
         violations.append('multiple_persons')
+        save_cheating_frame(small, 'multiple_persons', session_id)
+
     if phone_detected:
         violations.append('phone_detected')
+        save_cheating_frame(small, 'phone_detected', session_id)
+
     if gaze_off:
         violations.append('gaze_off')
-    if recognized_name == 'Unknown' and not face_absent:
+        save_cheating_frame(small, 'gaze_off', session_id)
+
+    if recognized_name in ('Unknown', 'MISMATCH') and not face_absent:
         violations.append('unknown_face')
+        save_cheating_frame(small, 'unknown_face', session_id)
 
-    # Simple suspicion score (0-1)
-    suspicion_score = min(len(violations) * 0.25, 1.0)
+    suspicion_score = round(min(len(violations) * 0.25, 1.0), 2)
 
-    # ── Save violations to DB ──────────────────────────────────────────────────
+    # Save violations to DB
     for v in violations:
-        ProctoringViolation.objects.create(
-            session=session,
-            violation_type=v,
-            suspicion_score=suspicion_score,
-        )
-
-    if violations:
-        logger.warning(f"Violations for {request.user.email}: {violations} (score={suspicion_score:.2f})")
+        try:
+            ProctoringViolation.objects.create(
+                session=session,
+                violation_type=v,
+                suspicion_score=suspicion_score,
+            )
+        except Exception:
+            pass
 
     return Response({
-        'violations': violations,
+        'violations':      violations,
         'suspicion_score': suspicion_score,
         'recognized_name': recognized_name,
-        'person_count': person_count,
+        'person_count':    person_count,
     })
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# API: Get violations for a session (teacher view)
-# ──────────────────────────────────────────────────────────────────────────────
+# ─────────────────────────────────────────────────────────────────────────────
+# Teacher APIs
+# ─────────────────────────────────────────────────────────────────────────────
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def session_violations(request, session_id):
-    """
-    Teacher can view all violations for a session.
-    GET /api/proctor/violations/<session_id>/
-    """
     if request.user.role != 'teacher':
         return Response({'error': 'Not allowed'}, status=403)
-
     try:
         session = ProctoringSession.objects.get(id=session_id)
     except ProctoringSession.DoesNotExist:
         return Response({'error': 'Session not found'}, status=404)
-
-    violations = ProctoringViolation.objects.filter(session=session).order_by('-detected_at')
-    data = [{
-        'type': v.violation_type,
-        'score': v.suspicion_score,
-        'at': v.detected_at,
-    } for v in violations]
-
-    return Response({
-        'student': session.student.email,
-        'exam': session.exam.title,
-        'violations': data,
-        'total': len(data),
-    })
+    violations = ProctoringViolation.objects.filter(
+        session=session).order_by('-detected_at')
+    data = [{'type': v.violation_type, 'score': v.suspicion_score,
+              'at': v.detected_at} for v in violations]
+    return Response({'student': session.student.email,
+                     'exam': session.exam.title,
+                     'violations': data, 'total': len(data)})
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# API: Get all sessions for an exam (teacher view)
-# ──────────────────────────────────────────────────────────────────────────────
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def exam_sessions(request, exam_id):
-    """
-    Teacher views proctoring summary for all students in an exam.
-    GET /api/proctor/exam/<exam_id>/sessions/
-    """
     if request.user.role != 'teacher':
         return Response({'error': 'Not allowed'}, status=403)
-
     sessions = ProctoringSession.objects.filter(
-        exam__id=exam_id,
-        exam__teacher=request.user
+        exam__id=exam_id, exam__teacher=request.user
     ).select_related('student', 'exam')
-
     data = []
     for s in sessions:
-        violation_count = ProctoringViolation.objects.filter(session=s).count()
-        data.append({
-            'session_id': s.id,
-            'student': s.student.email,
-            'started_at': s.started_at,
-            'violations': violation_count,
-        })
-
+        count = ProctoringViolation.objects.filter(session=s).count()
+        data.append({'session_id': s.id, 'student': s.student.email,
+                     'started_at': s.started_at, 'violations': count})
     return Response(data)

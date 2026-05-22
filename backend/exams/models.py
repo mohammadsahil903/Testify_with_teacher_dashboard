@@ -3,7 +3,7 @@ from accounts.models import User
 
 class Exam(models.Model):
     title = models.CharField(max_length=200)
-    teacher = models.ForeignKey(User, on_delete=models.CASCADE, limit_choices_to={'role': 'teacher'})
+    teacher = models.ForeignKey(User, on_delete=models.CASCADE, limit_choices_to={'role': 'teacher'}, null=True, blank=True)
     duration = models.IntegerField(default=60)
     created_at = models.DateTimeField(auto_now_add=True)
     is_template = models.BooleanField(default=False)
