@@ -19,23 +19,18 @@ logger = logging.getLogger(__name__)
 _known_encodings = []
 _known_names = []
 _encodings_loaded = False
-_last_capture_time = {}  # session_id -> timestamp
+_last_capture_time = {}
 
-# ── Ensure cheating folder exists ─────────────────────────────────────────────
 CHEATING_DIR = os.path.join(settings.BASE_DIR, 'cheating')
 os.makedirs(CHEATING_DIR, exist_ok=True)
 
 
-# ── Save cheating frame to disk ───────────────────────────────────────────────
 def save_cheating_frame(frame, reason, session_id):
-    """Saves a frame to cheating/ folder, max once every 3 seconds per session."""
     global _last_capture_time
     now = datetime.datetime.now()
     last = _last_capture_time.get(session_id, datetime.datetime.min)
-
     if (now - last).total_seconds() < 3:
-        return  # Too soon, skip
-
+        return
     _last_capture_time[session_id] = now
     timestamp = now.strftime('%Y%m%d_%H%M%S')
     filename = f"{reason}_session{session_id}_{timestamp}.jpg"
@@ -44,7 +39,6 @@ def save_cheating_frame(frame, reason, session_id):
     logger.warning(f"Cheating frame saved: {filename}")
 
 
-# ── Load face encodings ───────────────────────────────────────────────────────
 def _load_encodings():
     global _known_encodings, _known_names, _encodings_loaded
     if _encodings_loaded:
@@ -63,7 +57,6 @@ def _load_encodings():
     logger.info(f"Loaded {len(_known_names)} face encodings")
 
 
-# ── OpenCV cascades ───────────────────────────────────────────────────────────
 _face_cascade = None
 _eye_cascade  = None
 
@@ -79,7 +72,6 @@ def _get_cascades():
     return _face_cascade, _eye_cascade
 
 
-# ── Gaze detection ────────────────────────────────────────────────────────────
 def _check_gaze_opencv(gray, face):
     try:
         x, y, w, h = face
@@ -98,9 +90,6 @@ def _check_gaze_opencv(gray, face):
         return False
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# API: Start session
-# ─────────────────────────────────────────────────────────────────────────────
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def start_session(request):
@@ -119,9 +108,6 @@ def start_session(request):
     return Response({'session_id': session.id})
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# API: End session
-# ─────────────────────────────────────────────────────────────────────────────
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def end_session(request):
@@ -136,9 +122,6 @@ def end_session(request):
         return Response({'error': 'Session not found'}, status=404)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# API: Analyze frame
-# ─────────────────────────────────────────────────────────────────────────────
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 @parser_classes([JSONParser])
@@ -146,7 +129,6 @@ def analyze_frame(request):
     session_id = request.data.get('session_id')
     frame_b64  = request.data.get('frame', '')
 
-    # Decode frame
     try:
         if ',' in frame_b64:
             frame_b64 = frame_b64.split(',')[1]
@@ -156,8 +138,7 @@ def analyze_frame(request):
         if frame is None:
             raise ValueError("Invalid image")
     except Exception as e:
-        return Response({'violations': [], 'suspicion_score': 0.0,
-                         'recognized_name': 'ERROR'})
+        return Response({'violations': [], 'suspicion_score': 0.0, 'recognized_name': 'ERROR'})
 
     try:
         session = ProctoringSession.objects.get(id=session_id, student=request.user)
@@ -174,7 +155,6 @@ def analyze_frame(request):
     small = cv2.resize(frame, (320, 240))
     gray  = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
 
-    # ── 1. OpenCV face detection ──────────────────────────────────────────────
     face_cascade, _ = _get_cascades()
     faces = face_cascade.detectMultiScale(gray, 1.1, 4, minSize=(40, 40))
     person_count = len(faces)
@@ -184,7 +164,6 @@ def analyze_frame(request):
     elif person_count == 1:
         gaze_off = _check_gaze_opencv(gray, faces[0])
 
-    # ── 2. YOLO for phone + better person count ───────────────────────────────
     yolo_path = os.path.join(settings.BASE_DIR, 'proctoring', 'yolov8n.pt')
     if os.path.exists(yolo_path) and os.path.getsize(yolo_path) > 1_000_000:
         try:
@@ -204,7 +183,6 @@ def analyze_frame(request):
         except Exception as e:
             logger.warning(f"YOLO error: {e}")
 
-    # ── 3. Face recognition ───────────────────────────────────────────────────
     try:
         import face_recognition
         _load_encodings()
@@ -231,7 +209,6 @@ def analyze_frame(request):
     except Exception as e:
         logger.warning(f"Face recognition error: {e}")
 
-    # ── Build violations ──────────────────────────────────────────────────────
     if face_absent or person_count == 0:
         violations.append('face_absent')
         save_cheating_frame(small, 'face_absent', session_id)
@@ -254,7 +231,6 @@ def analyze_frame(request):
 
     suspicion_score = round(min(len(violations) * 0.25, 1.0), 2)
 
-    # Save violations to DB
     for v in violations:
         try:
             ProctoringViolation.objects.create(
@@ -273,9 +249,6 @@ def analyze_frame(request):
     })
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Teacher APIs
-# ─────────────────────────────────────────────────────────────────────────────
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def session_violations(request, session_id):
@@ -308,3 +281,58 @@ def exam_sessions(request, exam_id):
         data.append({'session_id': s.id, 'student': s.student.email,
                      'started_at': s.started_at, 'violations': count})
     return Response(data)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# NEW: Cheating photos for teacher
+# ─────────────────────────────────────────────────────────────────────────────
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def cheating_photos(request, exam_id, student_email):
+    if request.user.role != 'teacher':
+        return Response({'error': 'Not allowed'}, status=403)
+
+    try:
+        from accounts.models import User
+        student = User.objects.get(email=student_email)
+        session = ProctoringSession.objects.get(student=student, exam__id=exam_id)
+    except Exception:
+        return Response({'photos': [], 'total': 0})
+
+    session_prefix = f"session{session.id}_"
+    photos = []
+
+    if os.path.exists(CHEATING_DIR):
+        for filename in sorted(os.listdir(CHEATING_DIR)):
+            if session_prefix in filename:
+                violation_type = filename.split('_session')[0]
+                photos.append({
+                    'filename': filename,
+                    'violation_type': violation_type,
+                })
+
+    return Response({'photos': photos, 'total': len(photos)})
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def serve_cheating_image(request, filename):
+    if request.user.role != 'teacher':
+        return Response({'error': 'Not allowed'}, status=403)
+
+    filepath = os.path.join(CHEATING_DIR, filename)
+
+    # Security check
+    if not os.path.abspath(filepath).startswith(os.path.abspath(CHEATING_DIR)):
+        return Response({'error': 'Invalid path'}, status=400)
+
+    if not os.path.exists(filepath):
+        return Response({'error': 'File not found'}, status=404)
+
+    with open(filepath, 'rb') as f:
+        img_data = base64.b64encode(f.read()).decode('utf-8')
+
+    return Response({
+        'image': f"data:image/jpeg;base64,{img_data}",
+        'filename': filename,
+    })
